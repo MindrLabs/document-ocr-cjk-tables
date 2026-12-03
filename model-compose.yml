@@ -1,0 +1,89 @@
+controller:
+  adapter:
+    type: http-server
+    port: ${env.PORT | 8090}
+    base_path: /api
+  webui:
+    driver: gradio
+    port: ${env.SERVER_PORT | 8093}
+
+workflows:
+  - id: recognize-page
+    default: true
+    title: Read a page (PaddleOCR-VL-1.6)
+    description: Upload one page image. Text comes back as Markdown, tables as HTML.
+    jobs:
+      - id: read-page
+        component: pipeline
+        input:
+          image: ${input.image as image}
+          straighten: ${input.straighten as boolean | false}
+        output: ${output as markdown}
+
+components:
+  - id: vlm
+    type: http-server
+    port: ${env.VLLM_PORT as integer | 8091}
+    manage:
+      start:
+        - uv
+        - run
+        - --no-project
+        - --python=3.12
+        - --with=paddleocr[doc-parser]==3.7.0
+        - --with=paddlex[genai-vllm-server]==3.7.2
+        # flash-attn has no PyPI wheel. This one is for torch 2.8.
+        - --with=https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.3.14/flash_attn-2.8.2+cu128torch2.8-cp312-cp312-linux_x86_64.whl
+        - paddleocr
+        - genai_server
+        - --model_name=PaddleOCR-VL-1.6-0.9B
+        - --backend=vllm
+        - --host=127.0.0.1
+        - --port=${env.VLLM_PORT | 8091}
+    actions:
+      - id: health
+        default: true
+        path: /health
+        method: GET
+
+  - id: pipeline
+    type: http-server
+    port: ${env.PAGES_PORT as integer | 8092}
+    manage:
+      env:
+        VLM_URL: http://127.0.0.1:${env.VLLM_PORT | 8091}/v1
+        PAGES_PORT: "${env.PAGES_PORT | 8092}"
+        PADDLE_DEVICE: ${env.PADDLE_DEVICE | gpu:0}
+      start:
+        - uv
+        - run
+        - --no-project
+        - --python=3.12
+        - --index=https://www.paddlepaddle.org.cn/packages/stable/cu126/
+        - --index-strategy=unsafe-best-match
+        - --with=paddlepaddle-gpu==3.2.1
+        - --with=paddleocr[doc-parser]==3.7.0
+        - --with=paddlex[serving]==3.7.2
+        - sh
+        - -c
+        # PaddleX takes these two settings only from a config file: read text through vLLM, and load the straighten models.
+        - |
+          stock=$(python -c "import os, paddlex; print(os.path.dirname(paddlex.__file__))")/configs/pipelines/PaddleOCR-VL-1.6.yaml
+          config=$(mktemp -d)/pipeline.yaml
+          sed -e "s|backend: native|backend: vllm-server\n      server_url: $VLM_URL|" -e "s|use_doc_preprocessor: False|use_doc_preprocessor: True|" "$stock" > "$config"
+          exec paddlex --serve --pipeline "$config" --host 127.0.0.1 --port "$PAGES_PORT" --device "$PADDLE_DEVICE"
+    actions:
+      - id: read
+        default: true
+        path: /layout-parsing
+        method: POST
+        headers:
+          Content-Type: application/json
+        body:
+          file: ${input.image as base64}
+          fileType: 1
+          useDocOrientationClassify: ${input.straighten}
+          useDocUnwarping: ${input.straighten}
+          returnMarkdownImages: false
+          visualize: false
+        output: ${response.result.layoutParsingResults[0].markdown.text}
